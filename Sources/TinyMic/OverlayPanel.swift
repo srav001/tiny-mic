@@ -5,7 +5,7 @@ import Synchronization
 import simd
 
 /// A native Liquid Glass pill at the bottom centre of the screen under the mouse. A translucent greyscale ribbon
-/// rolls across the glass, rising with loudness and tightening with higher frequencies.
+/// opens into rolling folds with each syllable. Higher frequencies bring out finer ripples.
 /// Never takes focus or activates the app, so the user's text field keeps the keyboard.
 ///
 /// The display link pauses when the ribbon settles flat. Sound, a scale change or dismissal wakes the
@@ -45,10 +45,11 @@ import simd
             hidesOnDeactivate = false
             isOpaque = false
             backgroundColor = .clear
-            hasShadow = false // Liquid Glass draws its own edge highlight and shadow.
+            hasShadow = false
             animationBehavior = .none
 
             let glass = NSGlassEffectView(frame: bounds)
+            glass.style = .regular
             glass.cornerRadius = Panel.size.height / 2
             let content = NSView(frame: bounds)
             content.addSubview(waves)
@@ -58,6 +59,10 @@ import simd
 
         override var canBecomeKey: Bool { false }
         override var canBecomeMain: Bool { false }
+
+        // AppKit otherwise dulls the glass because this panel never takes focus. This undocumented
+        // appearance hook is local to the overlay; the focused app keeps all keyboard input.
+        @objc(_hasActiveAppearance) private func showsActiveGlass() -> Bool { true }
 
         func present(on screen: NSScreen) {
             let area = screen.visibleFrame
@@ -93,35 +98,41 @@ private final class WaveView: NSView {
     }
 }
 
-/// Silk: loudness sets the height, relative energy in the three frequency bands sets the wavelength.
-/// Integrate both phases so changes in the voice never jump the ribbon to a different position.
+/// A slow fold opens the ribbon. Two quicker ripples bend its path and reshape individual crests.
+/// The right side follows the left a little later, so syllables don't inflate the entire ribbon at once.
 private struct WaveMotion {
+    private var drive: Float = 0
     private(set) var volume: Float = 0
-    private(set) var cycles: Float = 0
-    private(set) var phase: Float = 0
-    private(set) var echo: Float = 0
+    private var tail: Float = 0
+    private var brightness: Float = 0
+    private var phase = SIMD3<Float>(0, 0.22, 0.58)
 
     mutating func update(_ rms: SIMD4<Float>, dt: Float) {
-        // -50 dB (room noise) to -20 dB (loud speech). A fast attack and a slower fall between syllables.
+        // Map −50…−20 dB into a soft knee so quieter syllables still open the ribbon.
         let target = rms.x > AudioLevel.noiseFloor ? min(1, log10(rms.x / AudioLevel.noiseFloor) / 1.5) : 0
         if target > 0 {
             let bands = SIMD3(rms.y, rms.z, rms.w)
             let energy = bands * bands
-            let brightness = (0.5 * energy.y + energy.z) / max(energy.sum(), 1e-12)
-            let pitch = 1.6 + 2.8 * brightness
-            if volume == 0 { cycles = pitch }
-            // Across half the width a change of one cycle moves crests by half a turn. Limit that
-            // change to less than the forward travel, so a sudden consonant can't reverse the wave.
-            let change = (pitch - cycles) * (1 - exp(-dt / 0.16))
-            let limit = 1.8 * dt
-            cycles += min(limit, max(-limit, change))
+            let tone = (0.5 * energy.y + energy.z) / max(energy.sum(), 1e-12)
+            brightness += (tone - brightness) * (volume == 0 ? 1 : 1 - exp(-dt / 0.11))
         } else if volume == 0 { return }
-        volume += (target - volume) * (1 - exp(-dt / (target > volume ? 0.046 : 0.165)))
-        if target == 0 && volume < 0.002 { self = WaveMotion(); return }
-        phase += dt * (0.80 + 0.16 * cycles + 0.44 * volume)
-        echo += dt * (0.62 + 0.58 * volume)
+
+        // Two stages ease into a syllable without a hard corner at its peak.
+        let level = target * (1.80 - 0.80 * target)
+        drive += (level - drive) * (1 - exp(-dt / (level > drive ? 0.030 : 0.19)))
+        volume += (drive - volume) * (1 - exp(-dt / 0.048))
+        tail += (volume - tail) * (1 - exp(-dt / 0.125))
+        if target == 0 && max(volume, tail) < 0.012 {
+            // Keep the phase through a pause rather than replaying the same first fold on every word.
+            self = WaveMotion(phase: phase)
+            return
+        }
+
+        // Turns per second: opening, shared bend, fine ripple. Change speed, never position.
+        let speed = SIMD3<Float>(0.15, 1.02, 1.72) + volume * SIMD3(0.375, 1, 1.24)
+            + brightness * SIMD3(0.10, 0.31, 0.60)
+        phase += dt * speed
         phase -= floor(phase)
-        echo -= floor(echo)
     }
 }
 
@@ -264,65 +275,91 @@ private extension WaveMotion {
         let start = Int(inset) / 4, end = (width - Int(inset) + 3) / 4
         let x = V(0.5, 1.5, 2.5, 3.5) + (Float(start * 4) - Float(width) * 0.5)
         let t0 = x / span
-        let roll = min(volume / 0.35, 1)
-        let turn = roll * roll * (3 - 2 * roll)
+        let rise = min(volume / 0.35, 1)
+        let turn = rise * rise * (3 - 2 * rise)
 
-        // Start the two travelling waves at the left edge. Rotate by four pixels per step instead of
-        // evaluating trigonometric functions at every column. Reset each frame so error can't accumulate.
-        let k = Float.pi * cycles, delta = k * 4 / span
-        var (s, c) = sincos(k * t0 - (2 * Float.pi * phase))
-        var (os, oc) = sincos((0.62 * k) * t0 + (2 * Float.pi * echo))
-        let ds = sin(delta), dc = cos(delta)
-        let dos = sin(0.62 * delta), doc = cos(0.62 * delta)
+        // Mix spatial frequencies instead of stretching a moving sine wave mid-flight.
+        let blend = 0.12 + 0.62 * brightness * brightness
+        // A little over 1½ turns gives three broad openings. Advance four columns per rotation.
+        let k = SIMD3<Float>(1.63, 2.03, 3.32) * Float.pi
+        let step = k * (4 / span)
+        let ds = sin(step), dc = cos(step)
+        var (s, c) = sincos(k.x * t0 - (2 * Float.pi * phase.x))
+        var (bend, bendCos) = sincos(k.y * t0 - (2 * Float.pi * phase.y))
+        var (detail, detailCos) = sincos(k.z * t0 - (2 * Float.pi * phase.z))
+        let lag = 0.5 * (tail - volume)
         for i in start..<end {
             let t = t0 + Float(i - start) * (4 / span)
-            let taper = simd_max(1 - t * t, .zero)
-            let a = volume * taper * taper
-            let sway = 5.4 * s + 0.8 * os
-            let band = 4.6 * (0.2 + 0.8 * s * s)
+            let t3 = t * t * t
+            let taper = simd_max(1 - t3 * t, .zero)
+            let envelope = volume + lag * (t + 1)
+            let a = envelope * taper
+            // The faces open in opposite directions but ride the same bend. Soften the crests
+            // without moving the crossings, so a fold can widen as it travels.
+            let roll = s + blend * (detail - s)
+            let fold = roll * (1.44 - 0.44 * roll * roll)
+            let lift = 1.55 * bend + 0.85 * detailCos
+            let opening = 7.6 * fold
+            let sway = opening + lift
+            let band = 0.55 + 1.1 * fold * fold
             let center = mid + scale * a * sway
             let radius = scale * (1.6 + a * band)
 
             // Project each edge's antialiasing width onto the vertical axis using its slope.
-            let da = (-4 * volume * scale / span) * t * taper
-            let ak = a * (k * scale / span)
-            let slope = ak * (5.4 * c + 0.496 * oc) + da * sway
-            let edge = (7.36 * ak) * s * c + da * band
+            let da = (scale / span) * (lag * taper - 4 * t3 * envelope)
+            let gain = a * (scale / span)
+            let dRoll = (k.x * (1 - blend)) * c + (k.z * blend) * detailCos
+            let dFold = dRoll * (1.44 - 1.32 * roll * roll)
+            let slope = gain * (7.6 * dFold + (1.55 * k.y) * bendCos - (0.85 * k.z) * detail) + da * sway
+            let edge = (2.2 * gain) * fold * dFold + da * band
             let top = slope - edge, bottom = slope + edge
             let upper = (1 + top * top).squareRoot(), lower = (1 + bottom * bottom).squareRoot()
             let topScale = 1 / upper, bottomScale = 1 / lower
 
             // Draw only rows touched by the front ribbon or its translucent rear fold.
-            let behind = 7.2 * (cosf(0.42) * s - sinf(0.42) * c) + 1.4 * oc
-            let rear = mid - scale * a * behind
-            let thickness = 0.5 + scale * (1.1 + 2.0 * a)
-            let first = max(0, Int(simd_reduce_min(simd_min(center - radius - 0.5 * upper, rear - thickness)).rounded(.up)))
-            let last = min(height - 1, Int(simd_reduce_max(simd_max(center + radius + 0.5 * lower, rear + thickness))))
+            let rear = mid + scale * a * (lift - opening)
+            let thickness = 0.5 + scale * (1.1 + 1.55 * a)
+            let first = max(0, Int(simd_reduce_min(center - radius - 0.5 * upper).rounded(.up)))
+            let last = min(height - 1, Int(simd_reduce_max(center + radius + 0.5 * lower)))
             let f = unit((1 - simd_abs(t)) / 0.53)
             let fade = 255 * f * f * (3 - 2 * f)
             let inv = 1 / radius, bias = 0.70 + (0.08 * turn) * c
-            let flip = 0.5 + (turn / 0.44) * s, tilt = (0.95 - 0.46 * a) / 0.44
+            let flip = 0.5 + (turn / 0.44) * fold, tilt = (0.95 - 0.46 * a) / 0.44
             let glint = 0.62 + 0.32 * c
-            (s, c) = (s * dc + c * ds, c * dc - s * ds)
-            (os, oc) = (os * doc + oc * dos, oc * doc - os * dos)
+            (s, c) = (s * dc.x + c * ds.x, c * dc.x - s * ds.x)
+            (bend, bendCos) = (bend * dc.y + bendCos * ds.y, bendCos * dc.y - bend * ds.y)
+            (detail, detailCos) = (detail * dc.z + detailCos * ds.z, detailCos * dc.z - detail * ds.z)
+
+            // Skip the transparent gap between the two folds. Composite their overlap in the front pass.
+            func rearOnly(_ start: Int, _ end: Int) {
+                if start >= end { return }
+                var delta = Float(start) - rear
+                let alpha = (0.55 * a) * fade
+                for row in start..<end {
+                    let back = alpha * unit(thickness - simd_abs(delta))
+                    pixels[row &* pitch &+ i] = (bytes(glint * back) &* 0x010101) | (bytes(back) &<< 24)
+                    delta += 1
+                }
+            }
+            let rearFirst = max(0, Int(simd_reduce_min(rear - thickness).rounded(.up)))
+            let rearEnd = min(height, Int(simd_reduce_max(rear + thickness)) + 1)
+            rearOnly(rearFirst, min(first, rearEnd))
+            rearOnly(max(last + 1, rearFirst), rearEnd)
 
             var y = Float(first) - center, rearY = Float(first) - rear
             var above = 0.5 + (radius + y) * topScale
             var below = 0.5 + (radius - y) * bottomScale
             for row in first...last {
                 let front = 0.88 * unit(simd_min(above, below))
-                var light = V.zero
-                if simd_reduce_max(front) > 0 {
-                    let d = y * inv
-                    let face = unit(flip.addingProduct(d, -tilt))
-                    let lighting = simd_max(V(repeating: 1).addingProduct(d, -d), .zero).squareRoot()
-                    let shade = bias.addingProduct(-0.15, d).addingProduct(0.17, lighting)
-                    let h = simd_max(1 - simd_abs(d + 0.45), .zero)
-                    let graphite = (0.16 * shade).addingProduct(0.12 * h, h * h)
-                    let pearl = V(repeating: 0.25).addingProduct(0.75, shade)
-                    let mix = face * face * (3 - 2 * face)
-                    light = unit(graphite.addingProduct(pearl - graphite, mix))
-                }
+                let d = y * inv
+                let face = unit(flip.addingProduct(d, -tilt))
+                let lighting = simd_max(V(repeating: 1).addingProduct(d, -d), .zero).squareRoot()
+                let shade = bias.addingProduct(-0.15, d).addingProduct(0.17, lighting)
+                let h = simd_max(1 - simd_abs(d + 0.45), .zero)
+                let graphite = (0.16 * shade).addingProduct(0.12 * h, h * h)
+                let pearl = V(repeating: 0.25).addingProduct(0.75, shade)
+                let mix = face * face * (3 - 2 * face)
+                let light = unit(graphite.addingProduct(pearl - graphite, mix))
                 let back = 0.55 * a * (1 - front) * unit(thickness - simd_abs(rearY))
                 let grey = (light * front).addingProduct(glint, back) * fade
                 let alpha = (front + back) * fade
