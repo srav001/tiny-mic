@@ -1,0 +1,17 @@
+.build/
+build/
+tmp/
+.swiftpm/
+*.xcodeproj/
+xcuserdata/
+.DS_Store
+
+# Local app bundles, model weights and signing material
+*.app/
+weights.bin
+*.keychain-db
+*.p12
+*.pem
+*.key
+.env
+.env.*

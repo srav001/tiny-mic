@@ -1,0 +1,14 @@
+{
+  "originHash" : "4b66e0f79768afcd16f7004567573b63054f3be10c03ee82e021b25db4be84c4",
+  "pins" : [
+    {
+      "identity" : "cohere-metal",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/srav001/cohere-metal",
+      "state" : {
+        "revision" : "7106cb6117c6bc922780ef7d456ee28f545f141a"
+      }
+    }
+  ],
+  "version" : 3
+}
