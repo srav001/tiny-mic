@@ -72,6 +72,8 @@ transcripts/
 transcript*.txt
 transcript*.json*
 *.wav
+!/Resources/Start.wav
+!/Resources/Stop.wav
 *.aif
 *.aiff
 *.caf

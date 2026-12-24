@@ -11,7 +11,13 @@ import os
 final class DictationController {
     enum Phase { case idle, recording, transcribing }
 
-    private(set) var phase = Phase.idle
+    private(set) var phase = Phase.idle {
+        didSet {
+            if (oldValue == .recording) != (phase == .recording) {
+                RecordingCue.play(recording: phase == .recording)
+            }
+        }
+    }
     private(set) var lastText = ""
     /// For example "4.2 s of speech → pasted in 38 ms".
     private(set) var lastTiming = ""
@@ -19,25 +25,40 @@ final class DictationController {
     private(set) var hotkeyActive = false
     private(set) var granted: Set<Permission> = []
 
+    /// macOS can report permission before this process can create a key listener.
+    var needsHotkeyRestart: Bool { !hotkeyActive && granted.contains(.inputMonitoring) }
+
     let settings: AppSettings
 
     @ObservationIgnored private let recorder = AudioRecorder()
     @ObservationIgnored private lazy var overlay = OverlayPanel(level: recorder.level)
     @ObservationIgnored private let transcriber: CohereTranscriber
+    /// Identity stays valid through stop, but never across a cancel or a failed load.
+    @ObservationIgnored private var current: Recording?
     @ObservationIgnored private lazy var monitor = HotkeyMonitor { [weak self] event in
         Task { @MainActor in self?.handle(event) }
     }
     /// Every engine operation runs on this chain, in the order the hotkey events arrived, so a quick
     /// stop or cancel can never overtake the load and keep-warm that its start began.
     @ObservationIgnored private var engineQueue: Task<Void, Never>?
-    /// Only one deadline can apply: the recording limit or the idle model expiry. Replacing it disarms the old one.
-    @ObservationIgnored private var deadline: Task<Void, Never>? {
-        didSet { oldValue?.cancel() }
+    /// One deadline, either the recording limit or the idle model expiry. Rescheduling a native
+    /// timer removes the old wake-up; cancelled Task sleeps held memory until their original due times.
+    @ObservationIgnored private var deadline: ContinuousClock.Instant? {
+        didSet { updateDeadline() }
     }
+    @ObservationIgnored private lazy var alarm: DispatchSourceTimer = {
+        let source = DispatchSource.makeTimerSource(queue: .main)
+        source.setEventHandler { [weak self] in self?.updateDeadline() }
+        // Dispatch uptime pauses during sleep. Recheck the continuous deadline on wake.
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateDeadline() }
+        }
+        source.activate()
+        return source
+    }()
 
     private static let modelFolder = FileManager.default.homeDirectoryForCurrentUser
         .appending(path: ".cache/cohere-metal/nano-q8q4", directoryHint: .isDirectory)
-    private static let minimumSamples = 16_000 * 3 / 10  // 0.3 s: shorter recordings are accidental taps
     private static let log = Logger(subsystem: "dev.tinymic.TinyMic", category: "dictation")
 
     init(settings: AppSettings) {
@@ -49,13 +70,23 @@ final class DictationController {
         }
     }
 
-    /// A permission is missing or something failed: the window should be shown.
-    var needsAttention: Bool { granted.count < Permission.allCases.count || error != nil }
+    private static var hasWeights: Bool {
+        ["weights.bin", "index.json"].allSatisfy {
+            FileManager.default.fileExists(atPath: modelFolder.appending(path: $0).path)
+        }
+    }
+    private static let missingModel = "Model not found in \(modelFolder.path). Export it with cohere-metal's tools/export.py."
+
+    /// Installer only. Build the Metal pipelines in a short-lived process, before the first
+    /// dictation. No audio, inference or model retained by the app that launches afterwards.
+    static func prepareMetal() {
+        guard hasWeights else { return }
+        do { _ = try CohereTranscriber(folder: modelFolder, preload: true) }
+        catch { print("Skipping Metal cache preparation: \(error.localizedDescription)") }
+    }
 
     func start() {
-        if !FileManager.default.fileExists(atPath: Self.modelFolder.appending(path: "weights.bin").path) {
-            error = "Model not found in \(Self.modelFolder.path). Export it with cohere-metal's tools/export.py."
-        }
+        if !Self.hasWeights { error = Self.missingModel }
         refreshPermissions()
     }
 
@@ -106,6 +137,7 @@ final class DictationController {
     private func beginRecording() {
         // A new attempt starts clean, so a failure that repeats is raised (and shown) again.
         error = nil
+        guard Self.hasWeights else { error = Self.missingModel; return }
         // The cached answer keeps a live permission check (about 2 ms) out of the time before the mic opens. Only a "no"
         // is re-checked, since the user may have allowed it in System Settings without coming back to TinyMic.
         if !granted.contains(.microphone) { refreshPermissions() }
@@ -115,77 +147,101 @@ final class DictationController {
             request(.microphone)
             return
         }
+        let recording: Recording
         do {
-            try recorder.start()
+            recording = try Recording(language: settings.language, mode: settings.verbatim ? .verbatim : .clean) {
+                [weak self] in self?.sectionReady($0)
+            }
+            try recorder.start(recording)
         } catch {
             self.error = "Couldn't start the microphone: \(error)"
             return
         }
+        current = recording
         phase = .recording
         overlay.show()
-        let limit = Task { [weak self] in
-            try? await Task.sleep(for: AudioRecorder.maxDuration)
-            // A sleep that ends as a stop arrives does not throw, so the cancel is checked here.
-            guard !Task.isCancelled, let self else { return }
-            monitor.recordingEnded()
-            finishRecording()
-        }
-        deadline = limit
-        enqueue { [transcriber] in
+        deadline = .now + AudioRecorder.maxDuration
+        enqueue { [transcriber, weak recording] in
+            // Loading does not use the samples. Don't retain them across a slow load if cancelled.
+            guard self.isCurrent(recording) else { return }
             do {
                 try await transcriber.load() // a no-op if the previous dictation's model is still loaded
                 // The recording may have ended while the model was loading.
-                guard !limit.isCancelled else { return }
+                guard self.isCurrent(recording), self.phase == .recording else { return }
                 // 900 ms keeps stop-to-text at ~33 ms vs ~57 ms without repeated passes. At 975 ms
                 // the GPU sometimes clocked down, making the next pass more expensive than at 750 ms.
                 await transcriber.startKeepingWarm(interval: .milliseconds(900))
             } catch {
+                guard self.isCurrent(recording) else { return }
+                if self.phase == .recording {
+                    self.monitor.recordingEnded()
+                    self.recorder.stop()
+                }
+                self.enterIdle(keepModel: false)
                 self.error = "Couldn't load the model: \(error.localizedDescription)"
+                self.recorder.prepareForNextStart()
             }
         }
     }
 
+    private func isCurrent(_ recording: Recording?) -> Bool {
+        recording != nil && current === recording
+    }
+
+    private func sectionReady(_ recording: Recording) {
+        enqueue { [transcriber, weak recording] in
+            guard let recording, self.current === recording, self.phase == .recording else { return }
+            await recording.advance(on: transcriber)
+        }
+    }
+
     private func finishRecording() {
+        guard let recording = current else { return }
         let stopped = ContinuousClock.now
         deadline = nil
-        let samples = recorder.stop()
+        recorder.stop()
         phase = .transcribing  // the recorder's level is 0 from here, so the waves settle flat
-        let mode: Engine.Mode = settings.verbatim ? .verbatim : .clean
-        let language = settings.language
+        let target = PasteTarget()
         enqueue { [transcriber] in
-            await transcriber.stopKeepingWarm()
-            if let text = await self.transcribe(samples, mode: mode, language: language) {
-                self.paste(text, seconds: Double(samples.count) / 16_000, stopped: stopped)
+            // A pending load may have failed after the stop press. Don't attempt a second load.
+            guard self.current === recording else { return }
+            Self.log.debug("recorded \(recording.count) samples")
+            do {
+                if let text = try await recording.finish(on: transcriber) {
+                    self.paste(text, seconds: Double(recording.count) / 16_000, stopped: stopped, target: target)
+                }
+            } catch {
+                self.error = "Transcription failed: \(error.localizedDescription)"
             }
             self.enterIdle()
             self.recorder.prepareForNextStart()
         }
     }
 
-    /// The trimmed transcript, or nil when there is nothing to paste (too short, silent, or failed).
-    private func transcribe(_ samples: [Float], mode: Engine.Mode, language: String) async -> String? {
-        Self.log.debug("recorded \(samples.count) samples")
-        guard samples.count >= Self.minimumSamples else { return nil }
-        do {
-            let text = try await transcriber.transcribe(samples, mode: mode, language: language).text
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            Self.log.debug("transcript: \(text, privacy: .public)")
-            return text.isEmpty ? nil : text
-        } catch {
-            self.error = "Transcription failed: \(error.localizedDescription)"
-            return nil
-        }
-    }
-
     /// Puts the text on the clipboard (so Cmd+V pastes it again later) and pastes it into the focused app.
-    private func paste(_ text: String, seconds: Double, stopped: ContinuousClock.Instant) {
+    private func paste(_ text: String, seconds: Double, stopped: ContinuousClock.Instant, target: PasteTarget) {
         lastText = text
+        lastTiming = ""
         // Trailing space so the next dictation doesn't run into this one.
-        TextInserter.copy(text + " ")
+        guard let copy = TextInserter.copy(text + " ") else {
+            error = "Couldn't copy your text. You can copy it from Last dictation."
+            return
+        }
         // Cached like the microphone check; only a "no" is re-checked before the paste.
         if !granted.contains(.accessibility) { refreshPermissions() }
         if granted.contains(.accessibility) {
-            TextInserter.paste()
+            switch TextInserter.paste(copy, into: target) {
+            case .focusChanged:
+                lastTiming = "Focus changed. Press Cmd+V to paste."
+                return
+            case .clipboardChanged:
+                lastTiming = "Clipboard changed. Copy the text from Last dictation."
+                return
+            case .unavailable:
+                error = "Couldn't paste automatically. Press Cmd+V to paste."
+                return
+            case .posted: break
+            }
             let ms = Int((ContinuousClock.now - stopped) / .milliseconds(1))
             // One live check once the keys are posted (about 2 ms, off the critical path): Accessibility revoked while
             // TinyMic runs makes the paste do nothing, and the cached answer would not know.
@@ -200,7 +256,7 @@ final class DictationController {
     }
 
     private func cancelRecording() {
-        _ = recorder.stop()
+        recorder.stop()
         enterIdle()
         enqueue { [transcriber] in
             await transcriber.stopKeepingWarm()
@@ -208,20 +264,36 @@ final class DictationController {
         }
     }
 
-    private func enterIdle() {
+    private func enterIdle(keepModel: Bool = true) {
+        current = nil
         overlay.hide()
         phase = .idle
-        deadline = Task { [weak self, transcriber] in
-            try? await Task.sleep(for: .seconds(120), tolerance: .seconds(1))
-            guard !Task.isCancelled else { return }
-            // Queue only the unload, never the sleep, so the next press can start immediately.
-            self?.enqueue { await transcriber.unload() }
+        deadline = keepModel ? .now + .seconds(120) : nil
+    }
+
+    /// A queued event always consults the current deadline, never the one that fired.
+    private func updateDeadline() {
+        guard let deadline else {
+            alarm.schedule(deadline: .distantFuture)
+            return
+        }
+        let remaining = deadline - .now
+        if remaining > .zero {
+            alarm.schedule(deadline: .now() + remaining / .seconds(1),
+                           leeway: phase == .idle ? .seconds(1) : .nanoseconds(0))
+        } else if phase == .recording {
+            monitor.recordingEnded()
+            finishRecording()
+        } else {
+            self.deadline = nil
+            enqueue { [transcriber] in await transcriber.unload() }
         }
     }
 
     private func enqueue(_ work: @escaping @MainActor () async -> Void) {
         let previous = engineQueue
-        engineQueue = Task {
+        // Send work to the engine before AppKit lays out the new status, without bypassing earlier operations.
+        engineQueue = Task.immediate {
             await previous?.value
             await work()
         }

@@ -10,7 +10,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp Resources/Info.plist "$app/Contents/"
 cp "$bin/TinyMic" "$app/Contents/MacOS/"
 cp -R "$bin/cohere-metal_CohereMetal.bundle" "$app/Contents/Resources/"
-cp Resources/AppIcon.icns "$app/Contents/Resources/"
+cp Resources/AppIcon.icns Resources/Start.wav Resources/Stop.wav "$app/Contents/Resources/"
 scripts/make-cert.sh
 codesign --force --sign "TinyMic Dev" --keychain "$HOME/Library/Keychains/tinymic-dev.keychain-db" "$app"
 [ "${1:-}" = "--no-launch" ] && exit 0

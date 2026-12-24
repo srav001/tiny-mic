@@ -11,4 +11,7 @@ codesign --verify --strict "$dest.new"
 while pkill -x TinyMic; do sleep 0.1; done
 rm -rf "$dest"
 mv "$dest.new" "$dest"
+# Preparing before the move still left first use waiting on Metal at the new path.
+echo "Preparing Metal before launching TinyMic…"
+"$dest/Contents/MacOS/TinyMic" --prepare-metal || echo "Metal preparation failed; TinyMic will retry on first use." >&2
 open "$dest"

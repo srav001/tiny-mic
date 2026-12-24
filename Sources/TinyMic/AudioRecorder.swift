@@ -23,7 +23,7 @@ enum AudioRecorderError: Error {
 /// `AudioOutputUnitStart` blocks about 50 ms and the first sample arrives as it returns. Requesting smaller device
 /// buffers (64-256 frames instead of 512) changed it by under 1.5 ms.
 ///
-/// stop() returns in about 0.1 ms: it closes the capture gate, copies the samples out and lets `AudioOutputUnitStop`
+/// stop() returns in about 0.1 ms: it seals the recording and lets `AudioOutputUnitStop`
 /// (about 15 ms, blocking) finish on a background queue; the next start() waits for it.
 ///
 /// Concurrency: main-actor isolated. The audio thread runs only `IOContext.capture`, which touches the sample buffer
@@ -45,23 +45,22 @@ final class AudioRecorder {
     /// Call only when not recording. Throws `noInputDevice` when there is no usable input device; nothing is opened
     /// then. Microphone permission is requested elsewhere: if access is denied, start() does not check it, and the
     /// device records silence.
-    func start() throws {
+    func start(_ recording: Recording) throws {
         let unit = try configuredUnit()
-        io.begin()
+        io.begin(recording)
         let status = AudioOutputUnitStart(unit)
         guard status == noErr else {
-            _ = io.end()
+            io.end()
             throw AudioRecorderError.startFailed(status)
         }
         isRecording = true
     }
 
-    /// Stops recording, closes the microphone and returns everything recorded since start(). Call only while recording.
-    func stop() -> [Float] {
+    /// Stops writing to the recording before returning. Never waits for the decoder.
+    func stop() {
         isRecording = false
-        let samples = io.end()
+        io.end()
         stopQueue.async { [io] in io.stopUnit() }
-        return samples
     }
 
     /// Sets up the audio unit (about 80 ms the first time) or follows a default-device or sample-rate change, so the
@@ -160,11 +159,8 @@ private func monoFloat(rate: Double) -> AudioStreamBasicDescription {
         mFormatFlags: kAudioFormatFlagsNativeFloatPacked | kAudioFormatFlagIsNonInterleaved,
         mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: 1, mBitsPerChannel: 32, mReserved: 0)
 }
-/// Hard cap on one recording: `AudioRecorder.maxDuration` of 16 kHz mono Float32, about 38 MB. Samples past it are dropped.
-private let maxSamples = Int(targetSampleRate) * Int(AudioRecorder.maxDuration.components.seconds)
 
-/// Capture state shared by the main actor and the audio thread. Lock-free: `capturing` is the gate that hands the sample
-/// buffer from the main actor (begin, end) to the audio thread (capture) and back.
+/// The gate hands the recording's writer from the main actor (begin, end) to the audio thread (capture) and back.
 private final class IOContext: @unchecked Sendable {
     /// Largest slice the unit is allowed to deliver. The device buffer range tops out at 4096 frames.
     static let scratchFrames: UInt32 = 4096
@@ -182,10 +178,8 @@ private final class IOContext: @unchecked Sendable {
     private let scratch = UnsafeMutablePointer<Float>.allocate(capacity: Int(scratchFrames))
     /// Pending input slice for the converter's input callback.
     private var pendingFrames: UInt32 = 0
-    /// 16 kHz samples of the current recording; allocated by begin() (untouched pages cost nothing), freed by end().
-    private var samples: UnsafeMutablePointer<Float>?
-    private var count = 0
-    /// Gate: while true the audio thread may write `samples` and `count`.
+    private var recording: Recording?
+    /// Gate: while true the audio thread may append to the recording.
     private let capturing = Atomic<Bool>(false)
     /// True while `capture` is between checking the gate and its last write, so end() can wait for it.
     private let inCapture = Atomic<Bool>(false)
@@ -202,23 +196,19 @@ private final class IOContext: @unchecked Sendable {
         return AudioConverterNew(&from, &to, &converter)
     }
 
-    func begin() {
+    func begin(_ recording: Recording) {
         if let converter { AudioConverterReset(converter) }
-        samples = .allocate(capacity: maxSamples)
-        count = 0
+        self.recording = recording
         capturing.store(true, ordering: .sequentiallyConsistent)
     }
 
-    /// Closes the gate, waits for a callback that is still inside it (at most one slice, microseconds), then copies the
-    /// recording out and frees the buffer. From here on the audio thread does nothing until the next begin().
-    func end() -> [Float] {
+    /// Wait for at most one callback already inside the gate, then release the writer.
+    func end() {
         capturing.store(false, ordering: .sequentiallyConsistent)
         while inCapture.load(ordering: .sequentiallyConsistent) { sched_yield() }
         level.store(.zero)
         filtered = .zero
-        guard let samples else { return [] }
-        defer { samples.deallocate(); self.samples = nil }
-        return Array(UnsafeBufferPointer(start: samples, count: count))
+        recording = nil
     }
 
     /// Blocks until the device has stopped, and so until no callback is running. Called on the stop queue.
@@ -232,8 +222,10 @@ private final class IOContext: @unchecked Sendable {
                  _ bus: UInt32, _ frames: UInt32) -> OSStatus {
         inCapture.store(true, ordering: .sequentiallyConsistent)
         defer { inCapture.store(false, ordering: .releasing) }
-        guard capturing.load(ordering: .sequentiallyConsistent), let unit, let samples,
-              frames <= Self.scratchFrames, count < maxSamples else { return noErr }
+        guard capturing.load(ordering: .sequentiallyConsistent), let unit, let recording,
+              frames <= Self.scratchFrames else { return noErr }
+        let tail = recording.tail
+        guard let destination = tail.baseAddress, !tail.isEmpty else { return noErr }
         var list = AudioBufferList(
             mNumberBuffers: 1,
             mBuffers: AudioBuffer(mNumberChannels: 1, mDataByteSize: frames * 4, mData: scratch))
@@ -242,21 +234,21 @@ private final class IOContext: @unchecked Sendable {
         publishLevels(frames)
 
         guard let converter else {
-            let room = min(Int(frames), maxSamples - count)
-            (samples + count).update(from: scratch, count: room)
-            count += room
+            let count = min(Int(frames), tail.count)
+            destination.initialize(from: scratch, count: count)
+            recording.commit(count)
             return noErr
         }
         pendingFrames = frames
-        var produced = UInt32(min(Int((Double(frames) * ratio).rounded(.up)) + 1, maxSamples - count))
+        var produced = UInt32(min(Int((Double(frames) * ratio).rounded(.up)) + 1, tail.count))
         var output = AudioBufferList(
             mNumberBuffers: 1,
-            mBuffers: AudioBuffer(mNumberChannels: 1, mDataByteSize: produced * 4, mData: samples + count))
-        // Returns `noMoreInput` once the slice is consumed; the samples produced so far are still valid.
-        let converted = AudioConverterFillComplexBuffer(
+            mBuffers: AudioBuffer(mNumberChannels: 1, mDataByteSize: produced * 4, mData: destination))
+        let result = AudioConverterFillComplexBuffer(
             converter, supplySlice, Unmanaged.passUnretained(self).toOpaque(), &produced, &output, nil)
-        guard converted == noErr || converted == noMoreInput else { return converted }
-        count += Int(produced)
+        // noMoreInput means the slice was consumed; the output is still valid.
+        guard result == noErr || result == noMoreInput else { return result }
+        recording.commit(Int(produced))
         return noErr
     }
 

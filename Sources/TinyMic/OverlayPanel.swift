@@ -40,7 +40,9 @@ import simd
             super.init(contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
             isFloatingPanel = true
             self.level = .statusBar
-            collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            // Join other apps’ full-screen Spaces even when reusing a panel created on the desktop.
+            collectionBehavior = [.canJoinAllApplications, .canJoinAllSpaces, .fullScreenAuxiliary,
+                                  .stationary, .ignoresCycle]
             ignoresMouseEvents = true
             hidesOnDeactivate = false
             isOpaque = false
