@@ -1,12 +1,9 @@
 import CoreGraphics
 import Foundation
 import Synchronization
-import os
 
 /// Device-dependent modifier bits: left/right Ctrl, Shift, Cmd, Alt and Fn. Caps Lock is not included.
 private let allDeviceModifierBits: UInt64 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x2000 | CGEventFlags.maskSecondaryFn.rawValue
-
-private let hotkeyLog = Logger(subsystem: "dev.tinymic.TinyMic", category: "hotkey")
 
 #if TAP_COUNT
 /// Test builds only (tmp/hotkey-test): how many times the taps woke the monitor's thread.
@@ -200,13 +197,6 @@ final class HotkeyMonitor: @unchecked Sendable {
         }
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         let flags = event.flags.rawValue
-        let (outcome, isHotkey) = state.withLock { s in
-            (s.update { $0.handle(type: type, keyCode: keyCode, flags: flags) }, keyCode == s.machine.key.keyCode)
-        }
-        // Only the hotkey's own up/down reach this (a few per dictation); debug logs cost nothing unless streamed.
-        if isHotkey, type == .flagsChanged {
-            hotkeyLog.debug("hotkey flags 0x\(String(flags, radix: 16), privacy: .public) -> \(String(describing: outcome), privacy: .public)")
-        }
-        if let outcome { handler(outcome) }
+        if let outcome = state.withLock({ $0.update { $0.handle(type: type, keyCode: keyCode, flags: flags) } }) { handler(outcome) }
     }
 }

@@ -14,6 +14,6 @@
     <key>LSUIElement</key><true/>
     <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
     <key>NSHighResolutionCapable</key><true/>
-    <key>NSMicrophoneUsageDescription</key><string>TinyMic records your voice while you hold the dictation key and transcribes it on this Mac.</string>
+    <key>NSMicrophoneUsageDescription</key><string>TinyMic records your voice while you dictate and transcribes it on this Mac.</string>
 </dict>
 </plist>

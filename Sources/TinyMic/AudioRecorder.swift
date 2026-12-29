@@ -34,7 +34,6 @@ final class AudioRecorder {
     /// Longest recording the sample buffer holds; later samples are dropped.
     nonisolated static let maxDuration = Duration.seconds(600)
     private var configured: (device: AudioDeviceID, rate: Double)?
-    private var isRecording = false
     private let io = IOContext()
     /// Loudness of the current recording, for the overlay's waves. Readable from any thread.
     nonisolated var level: AudioLevel { io.level }
@@ -53,12 +52,10 @@ final class AudioRecorder {
             io.end()
             throw AudioRecorderError.startFailed(status)
         }
-        isRecording = true
     }
 
     /// Stops writing to the recording before returning. Never waits for the decoder.
     func stop() {
-        isRecording = false
         io.end()
         stopQueue.async { [io] in io.stopUnit() }
     }
@@ -66,8 +63,10 @@ final class AudioRecorder {
     /// Sets up the audio unit (about 80 ms the first time) or follows a default-device or sample-rate change, so the
     /// next start() does not have to. Call only with microphone access granted. Never opens the microphone; about
     /// 0.5 ms when nothing changed (plus the wait for a stop() that is still finishing, 15 ms at most).
+    /// Skipped while a recording is open: a call queued by a cancelled dictation can run during the next one,
+    /// and reconfiguring the unit then would break it.
     func prepareForNextStart() {
-        if !isRecording { _ = try? configuredUnit() }
+        if !io.isCapturing { _ = try? configuredUnit() }
     }
 
     // MARK: - Configuration
@@ -201,6 +200,9 @@ private final class IOContext: @unchecked Sendable {
         self.recording = recording
         capturing.store(true, ordering: .sequentiallyConsistent)
     }
+
+    /// True from begin() until end(). Main actor only; it is the only writer of the gate.
+    var isCapturing: Bool { capturing.load(ordering: .relaxed) }
 
     /// Wait for at most one callback already inside the gate, then release the writer.
     func end() {

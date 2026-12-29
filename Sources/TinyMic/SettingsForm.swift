@@ -43,14 +43,10 @@ final class SettingsForm: NSView {
         }
 
         dictation.row("Hotkey", Picker(HotkeyKey.allCases.map(\.title), selected: settings.hotkey.title) {
-            controller.setHotkey(HotkeyKey.allCases[$0])
+            controller.setHotkey(HotkeyKey.allCases[$0], mode: controller.settings.hotkeyMode)
         })
         dictation.row("Mode", Picker(HotkeyMode.allCases.map(\.title), selected: settings.hotkeyMode.title) {
-            controller.setHotkeyMode(HotkeyMode.allCases[$0])
-        })
-        let language = AppSettings.languages.first { $0.code == settings.language }?.name
-        dictation.row("Language", Picker(AppSettings.languages.map(\.name), selected: language) {
-            settings.language = AppSettings.languages[$0].code
+            controller.setHotkey(controller.settings.hotkey, mode: HotkeyMode.allCases[$0])
         })
         dictation.row("Keep fillers (um, uh) and false starts", toggle(settings.verbatim, #selector(setVerbatim)))
         footer.row("Show in menu bar", toggle(settings.showInMenuBar, #selector(toggleMenu)))

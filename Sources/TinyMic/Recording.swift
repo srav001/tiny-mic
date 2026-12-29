@@ -15,17 +15,15 @@ final class Recording: @unchecked Sendable {
     private let published = Atomic<Int>(0)
     private let boundary = Atomic<Int>(SpeechSegment.limit)
     private let ready: DispatchSourceUserDataOr
-    private let language: String
     private let mode: Engine.Mode
     private var consumed = 0
     private var parts: [String] = []
     private var section: [Float] = []
 
-    init(language: String, mode: Engine.Mode, onReady: @escaping @MainActor @Sendable (Recording) -> Void) throws {
+    init(mode: Engine.Mode, onReady: @escaping @MainActor @Sendable (Recording) -> Void) throws {
         guard let storage = mmap(nil, Self.bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0),
               storage != MAP_FAILED else { throw POSIXError(.ENOMEM) }
         samples = storage.bindMemory(to: Float.self, capacity: Self.capacity)
-        self.language = language
         self.mode = mode
         ready = DispatchSource.makeUserDataOrSource(queue: .main)
         ready.setEventHandler { [weak self] in
@@ -78,8 +76,7 @@ final class Recording: @unchecked Sendable {
         engine.stopKeepingWarm()
         guard count >= 16_000 * 3 / 10 else { return nil }  // Ignore taps, not short final sections.
         while consumed < count { try decode(on: engine) }
-        let separator = language == "zh" || language == "ja" ? "" : " "
-        let text = parts.joined(separator: separator).trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = parts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : text
     }
 
@@ -91,7 +88,7 @@ final class Recording: @unchecked Sendable {
         section.removeAll(keepingCapacity: true)
         section.reserveCapacity(min(input.count, SpeechSegment.limit))
         section.append(contentsOf: input.prefix(size))
-        let text = try engine.transcribe(section, mode: mode, language: language).text
+        let text = try engine.transcribe(section, mode: mode).text
         if !text.isEmpty { parts.append(text) }
         consumed += size
     }

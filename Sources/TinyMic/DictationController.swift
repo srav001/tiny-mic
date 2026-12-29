@@ -9,12 +9,25 @@ import os
 /// Only an active recording runs GPU warm-up passes.
 @MainActor @Observable
 final class DictationController {
-    enum Phase { case idle, recording, transcribing }
+    enum Phase {
+        case idle, recording(Recording), transcribing(Recording)
+
+        /// Identity stays valid through stop, but never across a cancel or a failed load.
+        func holds(_ recording: Recording?) -> Bool {
+            switch self {
+            case .idle: false
+            case .recording(let held), .transcribing(let held): held === recording
+            }
+        }
+        var isRecording: Bool {
+            if case .recording = self { true } else { false }
+        }
+    }
 
     private(set) var phase = Phase.idle {
         didSet {
-            if (oldValue == .recording) != (phase == .recording) {
-                RecordingCue.play(recording: phase == .recording)
+            if oldValue.isRecording != phase.isRecording {
+                RecordingCue.play(recording: phase.isRecording)
             }
         }
     }
@@ -33,8 +46,7 @@ final class DictationController {
     @ObservationIgnored private let recorder = AudioRecorder()
     @ObservationIgnored private lazy var overlay = OverlayPanel(level: recorder.level)
     @ObservationIgnored private let transcriber: CohereTranscriber
-    /// Identity stays valid through stop, but never across a cancel or a failed load.
-    @ObservationIgnored private var current: Recording?
+    @ObservationIgnored private let media = MediaPause()
     @ObservationIgnored private lazy var monitor = HotkeyMonitor { [weak self] event in
         Task { @MainActor in self?.handle(event) }
     }
@@ -101,9 +113,10 @@ final class DictationController {
     }
 
     /// Changing the key or mode cancels a recording in progress.
-    func setHotkey(_ key: HotkeyKey) {
+    func setHotkey(_ key: HotkeyKey, mode: HotkeyMode) {
         settings.hotkey = key
-        monitor.configure(key: key, mode: settings.hotkeyMode)
+        settings.hotkeyMode = mode
+        monitor.configure(key: key, mode: mode)
     }
 
     /// Asks for `permission` (system prompt or System Settings), then re-reads all of them.
@@ -112,11 +125,6 @@ final class DictationController {
             await permission.request()
             refreshPermissions()
         }
-    }
-
-    func setHotkeyMode(_ mode: HotkeyMode) {
-        settings.hotkeyMode = mode
-        monitor.configure(key: settings.hotkey, mode: mode)
     }
 
     // MARK: Dictation
@@ -131,7 +139,7 @@ final class DictationController {
         }
         // A start that began no recording (mic unavailable, previous dictation still transcribing) must not leave
         // toggle mode waiting for a stop: the next press starts again.
-        if event == .start, phase != .recording { monitor.recordingEnded() }
+        if event == .start, !phase.isRecording { monitor.recordingEnded() }
     }
 
     private func beginRecording() {
@@ -147,33 +155,35 @@ final class DictationController {
             request(.microphone)
             return
         }
+        // Before the mic opens, so the pause lands while the audio unit starts.
+        media.pause()
         let recording: Recording
         do {
-            recording = try Recording(language: settings.language, mode: settings.verbatim ? .verbatim : .clean) {
+            recording = try Recording(mode: settings.verbatim ? .verbatim : .clean) {
                 [weak self] in self?.sectionReady($0)
             }
             try recorder.start(recording)
         } catch {
+            media.resume()
             self.error = "Couldn't start the microphone: \(error)"
             return
         }
-        current = recording
-        phase = .recording
+        phase = .recording(recording)
         overlay.show()
         deadline = .now + AudioRecorder.maxDuration
         enqueue { [transcriber, weak recording] in
             // Loading does not use the samples. Don't retain them across a slow load if cancelled.
-            guard self.isCurrent(recording) else { return }
+            guard self.phase.holds(recording) else { return }
             do {
                 try await transcriber.load() // a no-op if the previous dictation's model is still loaded
                 // The recording may have ended while the model was loading.
-                guard self.isCurrent(recording), self.phase == .recording else { return }
+                guard self.phase.isRecording, self.phase.holds(recording) else { return }
                 // 900 ms keeps stop-to-text at ~33 ms vs ~57 ms without repeated passes. At 975 ms
                 // the GPU sometimes clocked down, making the next pass more expensive than at 750 ms.
                 await transcriber.startKeepingWarm(interval: .milliseconds(900))
             } catch {
-                guard self.isCurrent(recording) else { return }
-                if self.phase == .recording {
+                guard self.phase.holds(recording) else { return }
+                if self.phase.isRecording {
                     self.monitor.recordingEnded()
                     self.recorder.stop()
                 }
@@ -184,27 +194,23 @@ final class DictationController {
         }
     }
 
-    private func isCurrent(_ recording: Recording?) -> Bool {
-        recording != nil && current === recording
-    }
-
     private func sectionReady(_ recording: Recording) {
         enqueue { [transcriber, weak recording] in
-            guard let recording, self.current === recording, self.phase == .recording else { return }
+            guard let recording, self.phase.isRecording, self.phase.holds(recording) else { return }
             await recording.advance(on: transcriber)
         }
     }
 
     private func finishRecording() {
-        guard let recording = current else { return }
+        guard case .recording(let recording) = phase else { return }
         let stopped = ContinuousClock.now
         deadline = nil
         recorder.stop()
-        phase = .transcribing  // the recorder's level is 0 from here, so the waves settle flat
+        phase = .transcribing(recording)  // the recorder's level is 0 from here, so the waves settle flat
         let target = PasteTarget()
         enqueue { [transcriber] in
             // A pending load may have failed after the stop press. Don't attempt a second load.
-            guard self.current === recording else { return }
+            guard self.phase.holds(recording) else { return }
             Self.log.debug("recorded \(recording.count) samples")
             do {
                 if let text = try await recording.finish(on: transcriber) {
@@ -265,7 +271,7 @@ final class DictationController {
     }
 
     private func enterIdle(keepModel: Bool = true) {
-        current = nil
+        media.resume()
         overlay.hide()
         phase = .idle
         deadline = keepModel ? .now + .seconds(120) : nil
@@ -280,8 +286,8 @@ final class DictationController {
         let remaining = deadline - .now
         if remaining > .zero {
             alarm.schedule(deadline: .now() + remaining / .seconds(1),
-                           leeway: phase == .idle ? .seconds(1) : .nanoseconds(0))
-        } else if phase == .recording {
+                           leeway: phase.isRecording ? .nanoseconds(0) : .seconds(1))
+        } else if phase.isRecording {
             monitor.recordingEnded()
             finishRecording()
         } else {

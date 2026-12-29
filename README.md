@@ -16,7 +16,9 @@ I built TinyMic for one job: turn speech into text wherever I’m typing on my M
 2. Press **Right Option**, speak, then press it again. **Escape** cancels.
 3. TinyMic transcribes the recording on the Mac and pastes the text at the cursor. The text stays on the clipboard.
 
-For longer recordings, TinyMic transcribes complete sections while I speak and pastes once, after I stop. Changes to **Language** or **Keep fillers** during a recording apply to the next one.
+If audio or video is playing when I start dictating, TinyMic pauses it, then resumes it after the text is pasted or when I cancel. It only resumes what it paused.
+
+For longer recordings, TinyMic transcribes complete sections while I speak and pastes once, after I stop. Changes to **Keep fillers** during a recording apply to the next one.
 
 If I switch apps while TinyMic finishes, I can paste the text myself with **Cmd+V**. If copying fails or the clipboard changes before the paste, the text is still available under **Last dictation** in settings.
 

@@ -10,73 +10,57 @@ import simd
 ///
 /// The display link pauses when the ribbon settles flat. Sound, a scale change or dismissal wakes the
 /// render thread. Hiding the overlay ends the thread entirely.
-@MainActor final class OverlayPanel {
-    private let level: AudioLevel
-    /// Created on first `show`, then reused.
-    private var panel: Panel?
+@MainActor final class OverlayPanel: NSPanel {
+    private static let size = NSSize(width: 168, height: 40)
 
-    init(level: AudioLevel) { self.level = level }
+    private let waves: WaveView
 
+    init(level: AudioLevel) {
+        let bounds = NSRect(origin: .zero, size: OverlayPanel.size)
+        waves = WaveView(frame: bounds.insetBy(dx: 12, dy: 6), level: level)
+        super.init(contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        isFloatingPanel = true
+        self.level = .statusBar
+        // Join other apps’ full-screen Spaces even when reusing a panel created on the desktop.
+        collectionBehavior = [.canJoinAllApplications, .canJoinAllSpaces, .fullScreenAuxiliary,
+                              .stationary, .ignoresCycle]
+        ignoresMouseEvents = true
+        hidesOnDeactivate = false
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        animationBehavior = .none
+
+        let glass = NSGlassEffectView(frame: bounds)
+        glass.style = .regular
+        glass.cornerRadius = OverlayPanel.size.height / 2
+        let content = NSView(frame: bounds)
+        content.addSubview(waves)
+        glass.contentView = content
+        contentView = glass
+    }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    // AppKit otherwise dulls the glass because this panel never takes focus. This undocumented
+    // appearance hook is local to the overlay; the focused app keeps all keyboard input.
+    @objc(_hasActiveAppearance) private func showsActiveGlass() -> Bool { true }
+
+    /// Always pairs with `hide()`: the next start waits for the previous render thread to end.
     func show() {
-        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) })
-            ?? NSScreen.main else { return }
-        let panel = self.panel ?? Panel(level: level)
-        self.panel = panel
-        panel.present(on: screen)
+        if let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) })
+            ?? NSScreen.main {
+            let area = screen.visibleFrame
+            setFrameOrigin(NSPoint(x: area.midX - OverlayPanel.size.width / 2, y: area.minY + 72))
+        }
+        waves.renderer.start(link: waves.displayLink(target: waves.renderer, selector: #selector(Renderer.step)))
+        orderFrontRegardless()
     }
 
     func hide() {
-        panel?.dismiss()
-    }
-
-    private final class Panel: NSPanel {
-        static let size = NSSize(width: 168, height: 40)
-
-        private let waves: WaveView
-
-        init(level: AudioLevel) {
-            let bounds = NSRect(origin: .zero, size: Panel.size)
-            waves = WaveView(frame: bounds.insetBy(dx: 12, dy: 6), level: level)
-            super.init(contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
-            isFloatingPanel = true
-            self.level = .statusBar
-            // Join other apps’ full-screen Spaces even when reusing a panel created on the desktop.
-            collectionBehavior = [.canJoinAllApplications, .canJoinAllSpaces, .fullScreenAuxiliary,
-                                  .stationary, .ignoresCycle]
-            ignoresMouseEvents = true
-            hidesOnDeactivate = false
-            isOpaque = false
-            backgroundColor = .clear
-            hasShadow = false
-            animationBehavior = .none
-
-            let glass = NSGlassEffectView(frame: bounds)
-            glass.style = .regular
-            glass.cornerRadius = Panel.size.height / 2
-            let content = NSView(frame: bounds)
-            content.addSubview(waves)
-            glass.contentView = content
-            contentView = glass
-        }
-
-        override var canBecomeKey: Bool { false }
-        override var canBecomeMain: Bool { false }
-
-        // AppKit otherwise dulls the glass because this panel never takes focus. This undocumented
-        // appearance hook is local to the overlay; the focused app keeps all keyboard input.
-        @objc(_hasActiveAppearance) private func showsActiveGlass() -> Bool { true }
-
-        func present(on screen: NSScreen) {
-            let area = screen.visibleFrame
-            setFrameOrigin(NSPoint(x: area.midX - Panel.size.width / 2, y: area.minY + 72))
-            waves.renderer.start(link: waves.displayLink(target: waves.renderer, selector: #selector(Renderer.step)))
-            orderFrontRegardless()
-        }
-
-        func dismiss() {
-            waves.renderer.stop()
-            orderOut(nil)
-        }
+        waves.renderer.stop()
+        orderOut(nil)
     }
 }
 

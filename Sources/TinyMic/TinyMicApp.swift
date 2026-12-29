@@ -16,6 +16,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             DictationController.prepareMetal()
             return
         }
+        if CommandLine.argc > 2, CommandLine.arguments[1] == "--media" {
+            if let words = MediaPause.run(Array(CommandLine.arguments.dropFirst(2))) { print(words, terminator: "") }
+            return
+        }
         let app = NSApplication.shared  // the app object must exist before the controller opens audio and windows
         let delegate = AppDelegate()
         app.delegate = delegate
