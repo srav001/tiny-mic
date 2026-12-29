@@ -50,7 +50,7 @@ Personal, offline dictation for macOS. The feature set is complete. Maintain cor
 - Export the Nano weights once with the pinned engine's `tools/export.py --encoder-quant q8 --decoder-quant q4 --out ~/.cache/cohere-metal/nano-q8q4`. The app never downloads a model.
 - Signing uses a dedicated local keychain, not the Mac login password. Supply its password through `TINYMIC_KEYCHAIN_PASSWORD`, a private single-line `.env.signing` file (mode 600), or the interactive prompt. Never commit signing material.
 - `scripts/run.sh --no-launch` builds and signs `build/TinyMic.app` with the stable local identity `TinyMic Dev`. Verify with `codesign --verify --strict build/TinyMic.app`. Without the flag, the script restarts TinyMic from the build directory.
-- Only install on request. `scripts/install.sh` replaces `/Applications/TinyMic.app`, prepares Metal if the model is available, then restarts TinyMic, interrupting any active dictation.
+- Install after every validated app change, without asking: `scripts/install.sh` replaces `/Applications/TinyMic.app`, prepares Metal if the model is available, then restarts TinyMic, interrupting any active dictation. Hold `tmp/.measure-lock` while installing if measurements may be running.
 - Permissions the app needs: Microphone, Input Monitoring (hotkey), Accessibility (paste).
 - Scratch files, simulations and proof go in `tmp/` (git-ignored). Hold `tmp/.measure-lock` while measuring. Local test scripts and evidence in `tmp/` are not part of a fresh checkout.
 - Use recorded speech only. Do not use the microphone, speakers, clipboard, foreground apps or global hotkeys for testing without explicit approval.
